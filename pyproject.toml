@@ -1,7 +1,7 @@
 [project]
 name = "weather"
 version = "0.1.0"
-description = "Add your description here"
+description = "Menu-driven weather CLI powered by OpenMeteo"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []

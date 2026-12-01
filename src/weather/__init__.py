@@ -1,2 +1,303 @@
+"""Weather CLI: menu de consola para consultar el clima actual con OpenMeteo."""
+
+from __future__ import annotations
+
+import json
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
+FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+
+DATA_DIR = Path.home() / ".weather"
+DATA_FILE = DATA_DIR / "cities.json"
+HTTP_TIMEOUT_SECONDS = 10
+MENU_BAR = "═" * 40
+
+
+# ---------------------------------------------------------------------------
+# Persistencia
+# ---------------------------------------------------------------------------
+
+
+def _load_data() -> dict[str, Any]:
+    """Carga ciudades, ciudad default y unidad desde el archivo JSON.
+
+    Returns:
+        Estado con las claves ``unit`` (``"C"`` o ``"F"``), ``default``
+        (nombre de la ciudad default o ``None``) y ``cities`` (lista de
+        dicts con name, country, latitude y longitude).
+    """
+    if not DATA_FILE.exists():
+        return {"unit": "C", "default": None, "cities": []}
+    try:
+        with DATA_FILE.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+    except json.JSONDecodeError:
+        return {"unit": "C", "default": None, "cities": []}
+    data.setdefault("unit", "C")
+    data.setdefault("default", None)
+    data.setdefault("cities", [])
+    return data
+
+
+def _save_data(data: dict[str, Any]) -> None:
+    """Guarda el estado de la aplicacion en el archivo JSON."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with DATA_FILE.open("w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# APIs OpenMeteo
+# ---------------------------------------------------------------------------
+
+
+def _get_json(url: str) -> dict[str, Any]:
+    """Ejecuta un GET y decodifica la respuesta JSON.
+
+    Args:
+        url: URL completa con query string.
+
+    Returns:
+        Respuesta decodificada como diccionario.
+
+    Raises:
+        urllib.error.URLError: Error de conexion, DNS o HTTP invalido.
+        TimeoutError: La respuesta excedio ``HTTP_TIMEOUT_SECONDS``.
+    """
+    with urllib.request.urlopen(url, timeout=HTTP_TIMEOUT_SECONDS) as response:
+        return json.load(response)
+
+
+def _geocode_city(name: str) -> dict[str, Any] | None:
+    """Busca una ciudad en la API de geocoding de OpenMeteo.
+
+    Args:
+        name: Nombre de la ciudad a buscar.
+
+    Returns:
+        Dict con ``name``, ``country``, ``latitude`` y ``longitude``,
+        o ``None`` si la busqueda no arrojo resultados.
+    """
+    query = urllib.parse.urlencode(
+        {"name": name, "count": 1, "language": "es", "format": "json"}
+    )
+    payload = _get_json(f"{GEOCODING_URL}?{query}")
+    results = payload.get("results") or []
+    if not results:
+        return None
+    top = results[0]
+    return {
+        "name": top["name"],
+        "country": top.get("country", ""),
+        "latitude": top["latitude"],
+        "longitude": top["longitude"],
+    }
+
+
+def _fetch_temperature(city: dict[str, Any], unit: str) -> float | None:
+    """Consulta la temperatura actual de una ciudad via OpenMeteo.
+
+    Args:
+        city: Dict con ``latitude`` y ``longitude`` de la ciudad.
+        unit: ``"C"`` para Celsius (default de la API) o ``"F"`` para
+            Fahrenheit.
+
+    Returns:
+        Temperatura actual en la unidad pedida, o ``None`` si la API no
+        reporta el campo ``temperature_2m``.
+    """
+    params: dict[str, Any] = {
+        "latitude": city["latitude"],
+        "longitude": city["longitude"],
+        "current": "temperature_2m",
+    }
+    if unit == "F":
+        params["temperature_unit"] = "fahrenheit"
+    query = urllib.parse.urlencode(params)
+    payload = _get_json(f"{FORECAST_URL}?{query}")
+    current = payload.get("current") or {}
+    return current.get("temperature_2m")
+
+
+def _unit_symbol(unit: str) -> str:
+    """Convierte ``"C"``/``"F"`` en el simbolo ``°C``/``°F``."""
+    return "°F" if unit == "F" else "°C"
+
+
+# ---------------------------------------------------------------------------
+# Mensajes y acciones del menu
+# ---------------------------------------------------------------------------
+
+
+def _render_menu(city_count: int, unit: str) -> None:
+    """Imprime el menu principal con el estado actual."""
+    print(MENU_BAR)
+    print("         WEATHER CLI")
+    print(MENU_BAR)
+    print("  1. Clima de ciudad default")
+    print(f"  2. Clima de todas las ciudades ({city_count})")
+    print("  3. Buscar y agregar ciudad")
+    print("  4. Eliminar ciudad")
+    print("  5. Establecer ciudad default")
+    print(f"  8. Ajustes ({_unit_symbol(unit)})")
+    print("  9. Salir")
+    print(MENU_BAR)
+
+
+def _show_weather(data: dict[str, Any], city: dict[str, Any]) -> None:
+    """Imprime la temperatura actual de una ciudad, con mensaje si falla."""
+    label = city["name"]
+    if city.get("country"):
+        label = f"{city['name']}, {city['country']}"
+    try:
+        temperature = _fetch_temperature(city, data["unit"])
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        print(f"  ✗ No se pudo consultar {label}: {exc.reason if hasattr(exc, 'reason') else exc}")
+        return
+    if temperature is None:
+        print(f"  ✗ OpenMeteo no reporta temperatura para {label}.")
+        return
+    print(f"  ✓ {label}: {temperature}{_unit_symbol(data['unit'])}")
+
+
+def _pick_city(data: dict[str, Any], action: str) -> dict[str, Any] | None:
+    """Muestra la lista numerada de ciudades y pide elegir una.
+
+    Args:
+        data: Estado actual de la aplicacion.
+        action: Verbo a mostrar en el prompt (ej. ``"eliminar"``).
+
+    Returns:
+        La ciudad elegida como dict, o ``None`` si no hay ciudades o
+        el numero no es valido.
+    """
+    cities = data["cities"]
+    if not cities:
+        print("  ✗ No hay ciudades guardadas. Agrega una con la opción 3.")
+        return None
+    for index, city in enumerate(cities, start=1):
+        default_tag = " (default)" if city["name"] == data["default"] else ""
+        print(f"  {index}. {city['name']}, {city['country']}{default_tag}")
+    choice = input(f"  ¿Qué ciudad quieres {action}? ").strip()
+    try:
+        position = int(choice)
+    except ValueError:
+        print(f"  ✗ '{choice}' no es un número.")
+        return None
+    if not 1 <= position <= len(cities):
+        print("  ✗ Número fuera de rango.")
+        return None
+    return cities[position - 1]
+
+
+def _add_city(data: dict[str, Any]) -> None:
+    """Opción 3: buscar una ciudad por nombre y agregarla al registro."""
+    name = input("  Nombre de la ciudad: ").strip()
+    if not name:
+        print("  ✗ Escribe un nombre para buscar.")
+        return
+    try:
+        city = _geocode_city(name)
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        print(f"  ✗ Error de conexión con OpenMeteo: {exc}")
+        return
+    if city is None:
+        print(f"  ✗ No se encontró ninguna ciudad llamada '{name}'.")
+        return
+    if any(c["name"] == city["name"] for c in data["cities"]):
+        print(f"  • '{city['name']}' ya está en tu lista.")
+        return
+    data["cities"].append(city)
+    if data["default"] is None:
+        data["default"] = city["name"]
+        print(f"  ✓ {city['name']}, {city['country']} agregada y establecida como default.")
+    else:
+        print(f"  ✓ {city['name']}, {city['country']} agregada.")
+    _save_data(data)
+
+
+def _remove_city(data: dict[str, Any]) -> None:
+    """Opción 4: eliminar una ciudad del registro."""
+    city = _pick_city(data, "eliminar")
+    if city is None:
+        return
+    data["cities"].remove(city)
+    if data["default"] == city["name"]:
+        data["default"] = None
+        print(f"  ✓ {city['name']} eliminada. Ya no hay ciudad default.")
+    else:
+        print(f"  ✓ {city['name']} eliminada.")
+    _save_data(data)
+
+
+def _set_default_city(data: dict[str, Any]) -> None:
+    """Opción 5: elegir cual ciudad guardada sera la default."""
+    city = _pick_city(data, "establecer como default")
+    if city is None:
+        return
+    data["default"] = city["name"]
+    print(f"  ✓ Ciudad default: {city['name']}.")
+    _save_data(data)
+
+
+def _open_settings(data: dict[str, Any]) -> None:
+    """Opción 8: mostrar y (opcionalmente) invertir la unidad de grados."""
+    current = _unit_symbol(data["unit"])
+    other = "°F" if data["unit"] == "C" else "°C"
+    answer = input(f"  Unidad actual: {current}. ¿Cambiar a {other}? (s/n) ").strip().lower()
+    if answer == "s":
+        data["unit"] = "F" if data["unit"] == "C" else "C"
+        print(f"  ✓ Unidad cambiada a {other}.")
+        _save_data(data)
+    else:
+        print("  • Unidad sin cambios.")
+
+
 def main() -> None:
-    print("Hello from weather!")
+    """Ejecuta el bucle principal del menu de Weather CLI."""
+    # La consola de Windows puede usar cp1252, incapaz de imprimir ═, ° o ✓.
+    sys.stdout.reconfigure(encoding="utf-8")
+    data = _load_data()
+    while True:
+        _render_menu(len(data["cities"]), data["unit"])
+        option = input("  Selecciona una opción: ").strip()
+        if option == "1":
+            if data["default"] is None:
+                print("  ✗ No hay ciudad default. Agrega una con la opción 3.")
+            else:
+                default_city = next(
+                    (c for c in data["cities"] if c["name"] == data["default"]), None
+                )
+                if default_city is None:
+                    print("  ✗ La ciudad default no está en la lista. Usa la opción 5.")
+                else:
+                    _show_weather(data, default_city)
+        elif option == "2":
+            if not data["cities"]:
+                print("  ✗ No hay ciudades guardadas. Agrega una con la opción 3.")
+            else:
+                for city in data["cities"]:
+                    _show_weather(data, city)
+        elif option == "3":
+            _add_city(data)
+        elif option == "4":
+            _remove_city(data)
+        elif option == "5":
+            _set_default_city(data)
+        elif option == "8":
+            _open_settings(data)
+        elif option == "9":
+            print("  ¡Hasta luego!")
+            break
+        else:
+            print(f"  ✗ '{option}' no es una opción válida.")
+
+
+if __name__ == "__main__":
+    main()

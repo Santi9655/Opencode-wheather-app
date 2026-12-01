@@ -7,13 +7,14 @@
 
 ## What this is
 
-A CLI weather app scaffold. `src/weather/__init__.py` only contains a hello-world `main()`. Target features per `Readme.md`: menu-driven console app that resolves a city via the OpenMeteo Geocoding API (`https://geocoding-api.open-meteo.com/v1/search`) and fetches weather via `https://api.open-meteo.com/v1/forecast`; saved/default cities and temperature units are meant to persist between runs.
+A menu-driven CLI weather app, implemented in a single file (`src/weather/__init__.py`). It resolves a city via the OpenMeteo Geocoding API (`https://geocoding-api.open-meteo.com/v1/search?name=...&count=1&language=es&format=json`) and fetches current temperature via `https://api.open-meteo.com/v1/forecast` (`current=temperature_2m`, `temperature_unit=fahrenheit` for °F). HTTP is stdlib `urllib` only — zero runtime dependencies by decision. State (cities, default city, °C/°F unit) persists in `~/.weather/cities.json`, not in the repo.
 
 ## Commands
 
 - Run the CLI entrypoint: `uv run weather` (console script defined in `pyproject.toml` as `weather = "weather:main"`, pointing at `src/weather/__init__.py::main`).
 - Add dependencies with `uv add <pkg>` — there is **no committed lockfile**; use `uv.lock` as the lock artifact and commit it once it exists.
 - First `uv run` may create `.venv/` (gitignored).
+- **Do not remove** the `sys.stdout.reconfigure(encoding="utf-8")` line in `main()`: the Windows console may default to cp1252, which cannot encode `═`, `°` or `✓` and crashes with `UnicodeEncodeError`.
 
 ## Not present (do not assume)
 
