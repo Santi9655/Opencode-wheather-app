@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import urllib.error
 import urllib.parse
@@ -17,6 +18,22 @@ DATA_DIR = Path.home() / ".weather"
 DATA_FILE = DATA_DIR / "cities.json"
 HTTP_TIMEOUT_SECONDS = 10
 MENU_BAR = "═" * 40
+
+# Códigos ANSI: cyan (menú), amarillo (temperatura), verde/rojo (ok/error).
+_CYAN = "96"
+_YELLOW = "93"
+_GREEN = "92"
+_RED = "91"
+
+# En tuberías o redirecciones el color se degrada a texto plano.
+_IS_TTY = sys.stdout.isatty()
+
+
+def _paint(text: str, code: str) -> str:
+    """Devuelve ``text`` envuelto en el color ANSI ``code`` si hay terminal."""
+    if _IS_TTY:
+        return f"\x1b[{code}m{text}\x1b[0m"
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -137,9 +154,9 @@ def _unit_symbol(unit: str) -> str:
 
 def _render_menu(city_count: int, unit: str) -> None:
     """Imprime el menu principal con el estado actual."""
-    print(MENU_BAR)
-    print("         WEATHER CLI")
-    print(MENU_BAR)
+    print(_paint(MENU_BAR, _CYAN))
+    print(_paint("         WEATHER CLI", _CYAN))
+    print(_paint(MENU_BAR, _CYAN))
     print("  1. Clima de ciudad default")
     print(f"  2. Clima de todas las ciudades ({city_count})")
     print("  3. Buscar y agregar ciudad")
@@ -147,7 +164,7 @@ def _render_menu(city_count: int, unit: str) -> None:
     print("  5. Establecer ciudad default")
     print(f"  8. Ajustes ({_unit_symbol(unit)})")
     print("  9. Salir")
-    print(MENU_BAR)
+    print(_paint(MENU_BAR, _CYAN))
 
 
 def _show_weather(data: dict[str, Any], city: dict[str, Any]) -> None:
@@ -158,12 +175,13 @@ def _show_weather(data: dict[str, Any], city: dict[str, Any]) -> None:
     try:
         temperature = _fetch_temperature(city, data["unit"])
     except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
-        print(f"  ✗ No se pudo consultar {label}: {exc.reason if hasattr(exc, 'reason') else exc}")
+        print(f"  {_paint('✗', _RED)} No se pudo consultar {label}: {exc.reason if hasattr(exc, 'reason') else exc}")
         return
     if temperature is None:
-        print(f"  ✗ OpenMeteo no reporta temperatura para {label}.")
+        print(f"  {_paint('✗', _RED)} OpenMeteo no reporta temperatura para {label}.")
         return
-    print(f"  ✓ {label}: {temperature}{_unit_symbol(data['unit'])}")
+    reading = f"{temperature}{_unit_symbol(data['unit'])}"
+    print(f"  {_paint('✓', _GREEN)} {label}: {_paint(reading, _YELLOW)}")
 
 
 def _pick_city(data: dict[str, Any], action: str) -> dict[str, Any] | None:
@@ -179,7 +197,7 @@ def _pick_city(data: dict[str, Any], action: str) -> dict[str, Any] | None:
     """
     cities = data["cities"]
     if not cities:
-        print("  ✗ No hay ciudades guardadas. Agrega una con la opción 3.")
+        print(f"  {_paint('✗', _RED)} No hay ciudades guardadas. Agrega una con la opción 3.")
         return None
     for index, city in enumerate(cities, start=1):
         default_tag = " (default)" if city["name"] == data["default"] else ""
@@ -188,10 +206,10 @@ def _pick_city(data: dict[str, Any], action: str) -> dict[str, Any] | None:
     try:
         position = int(choice)
     except ValueError:
-        print(f"  ✗ '{choice}' no es un número.")
+        print(f"  {_paint('✗', _RED)} '{choice}' no es un número.")
         return None
     if not 1 <= position <= len(cities):
-        print("  ✗ Número fuera de rango.")
+        print(f"  {_paint('✗', _RED)} Número fuera de rango.")
         return None
     return cities[position - 1]
 
@@ -200,15 +218,15 @@ def _add_city(data: dict[str, Any]) -> None:
     """Opción 3: buscar una ciudad por nombre y agregarla al registro."""
     name = input("  Nombre de la ciudad: ").strip()
     if not name:
-        print("  ✗ Escribe un nombre para buscar.")
+        print(f"  {_paint('✗', _RED)} Escribe un nombre para buscar.")
         return
     try:
         city = _geocode_city(name)
     except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
-        print(f"  ✗ Error de conexión con OpenMeteo: {exc}")
+        print(f"  {_paint('✗', _RED)} Error de conexión con OpenMeteo: {exc}")
         return
     if city is None:
-        print(f"  ✗ No se encontró ninguna ciudad llamada '{name}'.")
+        print(f"  {_paint('✗', _RED)} No se encontró ninguna ciudad llamada '{name}'.")
         return
     if any(c["name"] == city["name"] for c in data["cities"]):
         print(f"  • '{city['name']}' ya está en tu lista.")
@@ -216,9 +234,9 @@ def _add_city(data: dict[str, Any]) -> None:
     data["cities"].append(city)
     if data["default"] is None:
         data["default"] = city["name"]
-        print(f"  ✓ {city['name']}, {city['country']} agregada y establecida como default.")
+        print(f"  {_paint('✓', _GREEN)} {city['name']}, {city['country']} agregada y establecida como default.")
     else:
-        print(f"  ✓ {city['name']}, {city['country']} agregada.")
+        print(f"  {_paint('✓', _GREEN)} {city['name']}, {city['country']} agregada.")
     _save_data(data)
 
 
@@ -230,9 +248,9 @@ def _remove_city(data: dict[str, Any]) -> None:
     data["cities"].remove(city)
     if data["default"] == city["name"]:
         data["default"] = None
-        print(f"  ✓ {city['name']} eliminada. Ya no hay ciudad default.")
+        print(f"  {_paint('✓', _GREEN)} {city['name']} eliminada. Ya no hay ciudad default.")
     else:
-        print(f"  ✓ {city['name']} eliminada.")
+        print(f"  {_paint('✓', _GREEN)} {city['name']} eliminada.")
     _save_data(data)
 
 
@@ -242,7 +260,7 @@ def _set_default_city(data: dict[str, Any]) -> None:
     if city is None:
         return
     data["default"] = city["name"]
-    print(f"  ✓ Ciudad default: {city['name']}.")
+    print(f"  {_paint('✓', _GREEN)} Ciudad default: {city['name']}.")
     _save_data(data)
 
 
@@ -253,7 +271,7 @@ def _open_settings(data: dict[str, Any]) -> None:
     answer = input(f"  Unidad actual: {current}. ¿Cambiar a {other}? (s/n) ").strip().lower()
     if answer == "s":
         data["unit"] = "F" if data["unit"] == "C" else "C"
-        print(f"  ✓ Unidad cambiada a {other}.")
+        print(f"  {_paint('✓', _GREEN)} Unidad cambiada a {other}.")
         _save_data(data)
     else:
         print("  • Unidad sin cambios.")
@@ -263,24 +281,27 @@ def main() -> None:
     """Ejecuta el bucle principal del menu de Weather CLI."""
     # La consola de Windows puede usar cp1252, incapaz de imprimir ═, ° o ✓.
     sys.stdout.reconfigure(encoding="utf-8")
+    # La consola clásica de Windows trae el procesamiento ANSI desactivado;
+    # esta llamada lo activa. En otros sistemas es un no-op.
+    os.system("")
     data = _load_data()
     while True:
         _render_menu(len(data["cities"]), data["unit"])
         option = input("  Selecciona una opción: ").strip()
         if option == "1":
             if data["default"] is None:
-                print("  ✗ No hay ciudad default. Agrega una con la opción 3.")
+                print(f"  {_paint('✗', _RED)} No hay ciudad default. Agrega una con la opción 3.")
             else:
                 default_city = next(
                     (c for c in data["cities"] if c["name"] == data["default"]), None
                 )
                 if default_city is None:
-                    print("  ✗ La ciudad default no está en la lista. Usa la opción 5.")
+                    print(f"  {_paint('✗', _RED)} La ciudad default no está en la lista. Usa la opción 5.")
                 else:
                     _show_weather(data, default_city)
         elif option == "2":
             if not data["cities"]:
-                print("  ✗ No hay ciudades guardadas. Agrega una con la opción 3.")
+                print(f"  {_paint('✗', _RED)} No hay ciudades guardadas. Agrega una con la opción 3.")
             else:
                 for city in data["cities"]:
                     _show_weather(data, city)
@@ -296,7 +317,7 @@ def main() -> None:
             print("  ¡Hasta luego!")
             break
         else:
-            print(f"  ✗ '{option}' no es una opción válida.")
+            print(f"  {_paint('✗', _RED)} '{option}' no es una opción válida.")
 
 
 if __name__ == "__main__":
