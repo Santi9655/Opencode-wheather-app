@@ -1,4 +1,4 @@
-"""Weather CLI: menu de consola para consultar el clima actual con OpenMeteo."""
+"""Weather CLI: menu de consola para consultar el clima actual y el pronóstico de 7 días con OpenMeteo."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,48 @@ DATA_DIR = Path.home() / ".weather"
 DATA_FILE = DATA_DIR / "cities.json"
 HTTP_TIMEOUT_SECONDS = 10
 MENU_BAR = "═" * 40
+FORECAST_DAYS = 7
+
+# Códigos WMO que OpenMeteo reporta en ``daily.weather_code``, traducidos
+# a descripciones cortas en español.
+_WMO_DESCRIPTIONS: dict[int, str] = {
+    0: "Despejado",
+    1: "Mayormente despejado",
+    2: "Parcialmente nublado",
+    3: "Nublado",
+    45: "Niebla",
+    48: "Niebla con escarcha",
+    51: "Llovizna leve",
+    53: "Llovizna moderada",
+    55: "Llovizna intensa",
+    56: "Llovizna helada leve",
+    57: "Llovizna helada intensa",
+    61: "Lluvia leve",
+    63: "Lluvia moderada",
+    65: "Lluvia fuerte",
+    66: "Lluvia helada leve",
+    67: "Lluvia helada fuerte",
+    71: "Nieve leve",
+    73: "Nieve moderada",
+    75: "Nieve intensa",
+    77: "Granos de nieve",
+    80: "Chubascos leves",
+    81: "Chubascos moderados",
+    82: "Chubascos violentos",
+    85: "Chubascos de nieve leves",
+    86: "Chubascos de nieve intensos",
+    95: "Tormenta eléctrica",
+    96: "Tormenta con granizo leve",
+    99: "Tormenta con granizo fuerte",
+}
+
+# Abreviaturas de días y meses en español para formatear las fechas del
+# pronóstico sin depender del locale de la consola.
+_WEEKDAYS_ES = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
+_MONTHS_ES = [
+    "ene", "feb", "mar", "abr", "may", "jun",
+    "jul", "ago", "sep", "oct", "nov", "dic",
+]
 
 # Códigos ANSI: cyan (menú), amarillo (temperatura), verde/rojo (ok/error).
 _CYAN = "96"
@@ -142,6 +185,52 @@ def _fetch_temperature(city: dict[str, Any], unit: str) -> float | None:
     return current.get("temperature_2m")
 
 
+def _fetch_daily_forecast(
+    city: dict[str, Any], unit: str
+) -> dict[str, list[Any]] | None:
+    """Consulta el pronóstico diario de 7 días de una ciudad via OpenMeteo.
+
+    Args:
+        city: Dict con ``latitude`` y ``longitude`` de la ciudad.
+        unit: ``"C"`` para Celsius (default de la API) o ``"F"`` para
+            Fahrenheit.
+
+    Returns:
+        Bloque ``daily`` de la respuesta con las listas ``time``,
+        ``temperature_2m_max``, ``temperature_2m_min`` y ``weather_code``,
+        o ``None`` si la API no reporta el bloque diario.
+    """
+    params: dict[str, Any] = {
+        "latitude": city["latitude"],
+        "longitude": city["longitude"],
+        "daily": "temperature_2m_max,temperature_2m_min,weather_code",
+        "forecast_days": FORECAST_DAYS,
+        "timezone": "auto",
+    }
+    if unit == "F":
+        params["temperature_unit"] = "fahrenheit"
+    query = urllib.parse.urlencode(params)
+    payload = _get_json(f"{FORECAST_URL}?{query}")
+    daily = payload.get("daily") or {}
+    if not daily.get("time"):
+        return None
+    return daily
+
+
+def _wmo_description(code: Any) -> str:
+    """Convierte un código WMO de OpenMeteo en una descripción corta."""
+    return _WMO_DESCRIPTIONS.get(code, "Tiempo desconocido")
+
+
+def _format_day(iso_date: str) -> str:
+    """Da formato ``"mié 03 dic"`` a una fecha ISO del pronóstico."""
+    try:
+        day = date.fromisoformat(iso_date)
+    except ValueError:
+        return iso_date
+    return f"{_WEEKDAYS_ES[day.weekday()]} {day.day:02d} {_MONTHS_ES[day.month - 1]}"
+
+
 def _unit_symbol(unit: str) -> str:
     """Convierte ``"C"``/``"F"`` en el simbolo ``°C``/``°F``."""
     return "°F" if unit == "F" else "°C"
@@ -162,6 +251,7 @@ def _render_menu(city_count: int, unit: str) -> None:
     print("  3. Buscar y agregar ciudad")
     print("  4. Eliminar ciudad")
     print("  5. Establecer ciudad default")
+    print(f"  6. Pronóstico 7 días de todas las ciudades ({city_count})")
     print(f"  8. Ajustes ({_unit_symbol(unit)})")
     print("  9. Salir")
     print(_paint(MENU_BAR, _CYAN))
@@ -182,6 +272,35 @@ def _show_weather(data: dict[str, Any], city: dict[str, Any]) -> None:
         return
     reading = f"{temperature}{_unit_symbol(data['unit'])}"
     print(f"  {_paint('✓', _GREEN)} {label}: {_paint(reading, _YELLOW)}")
+
+
+def _show_forecast(data: dict[str, Any], city: dict[str, Any]) -> None:
+    """Imprime el pronóstico de 7 días de una ciudad, con mensaje si falla.
+
+    Un fallo de red o una respuesta incompleta no abortan al resto de
+    ciudades: cada bloque es independiente, como en la opción 2.
+    """
+    label = city["name"]
+    if city.get("country"):
+        label = f"{city['name']}, {city['country']}"
+    try:
+        daily = _fetch_daily_forecast(city, data["unit"])
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        print(f"  {_paint('✗', _RED)} No se pudo consultar {label}: {exc.reason if hasattr(exc, 'reason') else exc}")
+        return
+    if daily is None:
+        print(f"  {_paint('✗', _RED)} OpenMeteo no reporta pronóstico para {label}.")
+        return
+    times = daily.get("time") or []
+    max_temps = daily.get("temperature_2m_max") or []
+    min_temps = daily.get("temperature_2m_min") or []
+    codes = daily.get("weather_code") or []
+    unit_sym = _unit_symbol(data["unit"])
+    print(f"  {_paint('✓', _GREEN)} Pronóstico para {label}:")
+    for iso_date, tmax, tmin, code in zip(times, max_temps, min_temps, codes):
+        tmax_text = f"{tmax:g}{unit_sym}" if tmax is not None else "—"
+        tmin_text = f"{tmin:g}" if tmin is not None else "—"
+        print(f"    {_format_day(iso_date)}  {tmin_text} / {tmax_text}  {_wmo_description(code)}")
 
 
 def _pick_city(data: dict[str, Any], action: str) -> dict[str, Any] | None:
@@ -311,6 +430,12 @@ def main() -> None:
             _remove_city(data)
         elif option == "5":
             _set_default_city(data)
+        elif option == "6":
+            if not data["cities"]:
+                print(f"  {_paint('✗', _RED)} No hay ciudades guardadas. Agrega una con la opción 3.")
+            else:
+                for city in data["cities"]:
+                    _show_forecast(data, city)
         elif option == "8":
             _open_settings(data)
         elif option == "9":
